@@ -17,6 +17,8 @@ import csv
 ROOT_PATH = r"/mnt/d/Users/ag399/Dissertation/Experimental_DLC/Dissertation_Data_Systemic/Systemic/Ventral_videos_compressed_analysis_from_gaitanalysis_software/labels-2/labels"
 SAVE_PATH = r"/mnt/d/Users/ag399/Dissertation/Kinematic_DLC_scripts/Systemic_Output"
 
+comparision_save_path = r"/mnt/d/Users/ag399/Dissertation/phase_comparision"
+
 
 # comment them out if you dont want it. p49 , p56, p63, p70, p77, p84, p91, p98, p105, p112 
 TARGET_TIMEPOINTS  = {"p49","p63","p112"}
@@ -47,7 +49,7 @@ mouse_genotypes = {
     }
 
 GENOTYPE_ORDER = ["WT","SOD1"]
-save_as_svg = 0
+save_as_svg = 1
 save_csv = 1  
 
 
@@ -72,6 +74,28 @@ def extract_mouse_number(filepath):
 def extract_timepoint(filepath):
     match = re.search(r"(p\d+)", os.path.basename(filepath))
     return match.group(1) if match else None
+
+def print_replicate_breakdown(results_df):
+    print("\n" + "="*60)
+    print("REPLICATE STRUCTURE (BIO vs TECHNICAL)")
+    print("="*60)
+
+    print(f"Total files (technical replicates): {len(results_df)}")
+    print(f"Total mice (biological replicates): {results_df['mouse_number'].nunique()}")
+    print(f"Mean technical reps per mouse: "
+          f"{len(results_df)/results_df['mouse_number'].nunique():.2f}")
+
+    print("\nBreakdown per mouse:")
+    summary = results_df.groupby("mouse_number").agg(
+        n_files=("dlc_num", "count"),
+        gen=("genotype", "first"),
+        timepoints=("p_id", lambda x: ",".join(sorted(set(x))))
+    )
+
+    print(summary)
+
+def circular_mean_deg(x):
+    return np.degrees(np.angle(np.mean(np.exp(1j*np.deg2rad(x))))) % 360
 
 # =============================================================================
 # Reference utility functions (ported directly from reference codebase)
@@ -186,6 +210,29 @@ def heur_circular(x_axis, stride, s_mean, idx_flag=False):
     if idx_flag:
         return phi, R, mean_phi, N, new_idx
     return phi, R, mean_phi, N
+
+
+def pool_stride_phases_rad(subset):
+    """
+    Pool per-stride phase arrays (radians) across every row (DLC file) in
+    `subset` into ONE flat array, exactly the way the computational script's
+    summary_statistics()/plot_save_histogram_polar() concatenate per-cycle
+    phases across all seeds before computing a single circular mean.
+
+    This gives every individual stride equal weight, rather than averaging
+    per-file means first (which gives every file equal weight regardless of
+    how many strides it contains). Using this everywhere the group-level
+    circular mean/SD/R is reported keeps the biological and computational
+    pipelines measuring the identical statistic.
+    """
+    arrays = [
+        np.asarray(p) for p in subset["per_stride_phases_rad"]
+        if p is not None and len(np.asarray(p)) > 0
+    ]
+    if not arrays:
+        return np.array([])
+    pooled = np.concatenate(arrays)
+    return pooled[np.isfinite(pooled)]
 
 
 def iqr_mean(data):
@@ -578,8 +625,17 @@ def plot_polar_genotype_timepoint(results_df, genotype, p_id):
 
 def print_summary_table(results_df):
     """
-    Prints a clean summary table of mean ± std inter-phase
-    for specified genotype × timepoint combinations.
+    Prints a clean summary table of pooled-stride circular mean/SD/R for
+    specified genotype × timepoint combinations.
+
+    IMPORTANT: this pools every individual per-stride phase across all DLC
+    files/mice in the group and computes ONE circular mean directly over
+    that pool (equal weight per stride) — this is exactly what the
+    computational script's summary_statistics()/plot_save_histogram_polar()
+    do when they concatenate per-cycle phases across all seeds. Previously
+    this table averaged each file's already-averaged mean_phase_deg (equal
+    weight per file), which is a *different* statistic and is not directly
+    comparable to the computational pipeline's numbers.
     """
     SUMMARY_GROUPS = [
         ("WT",   "p49"),
@@ -588,11 +644,14 @@ def print_summary_table(results_df):
         ("SOD1", "p112"),
     ]
 
-    print("\n" + "=" * 65)
-    print("INTER-PHASE SUMMARY TABLE")
-    print("=" * 65)
-    print(f"  {'Group':<16} {'N mice':<9} {'N files':<9} {'Mean (°)':<12} {'SD (°)':<10} {'Circ. R'}")
-    print(f"  {'-'*63}")
+    print_replicate_breakdown(results_df)
+
+    print("\n" + "=" * 82)
+    print("INTER-PHASE SUMMARY TABLE (pooled strides — matches computational pipeline)")
+    print("=" * 82)
+    print(f"  {'Group':<16} {'N mice':<9} {'N files':<9} {'N strides':<11} "
+          f"{'Mean (°)':<12} {'Circ SD (°)':<13} {'Circ. R'}")
+    print(f"  {'-'*82}")
 
     for genotype, tp in SUMMARY_GROUPS:
         subset = results_df[
@@ -601,24 +660,29 @@ def print_summary_table(results_df):
         ]
 
         if subset.empty:
-            print(f"  {genotype+' '+tp:<16} {'—':<9} {'—':<9} {'—':<12} {'—':<10} —")
+            print(f"  {genotype+' '+tp:<16} {'—':<9} {'—':<9} {'—':<11} {'—':<12} {'—':<13} —")
             continue
 
-        phases  = subset["mean_phase_deg"].dropna().values
         n_mice  = subset["mouse_number"].nunique()
-        n_files = len(phases)
+        n_files = len(subset)
 
-        mean_phase = np.mean(phases)
-        std_phase  = np.std(phases, ddof=1) if len(phases) > 1 else 0.0
+        pooled_phi = pool_stride_phases_rad(subset)   # radians, every stride, equal weight
+        n_strides  = len(pooled_phi)
 
-        # circular R for consistency with rest of pipeline
-        theta    = np.deg2rad(phases)
-        _, circ_R = circular_mean(theta)
+        if n_strides == 0:
+            print(f"  {genotype+' '+tp:<16} {n_mice:<9} {n_files:<9} {'0':<11} {'—':<12} {'—':<13} —")
+            continue
 
-        print(f"  {genotype+' '+tp:<16} {n_mice:<9} {n_files:<9} "
-              f"{mean_phase:<12.2f} {std_phase:<10.2f} {circ_R:.3f}")
+        mean_phi, circ_R = circular_mean(pooled_phi)
+        mean_phase_deg    = float(np.degrees(mean_phi) % 360)
+        if mean_phase_deg > 180:
+            mean_phase_deg = 360 - mean_phase_deg
+        circ_sd_deg = float(np.degrees(np.sqrt(-2 * np.log(circ_R + 1e-9))))
 
-    print("=" * 65)
+        print(f"  {genotype+' '+tp:<16} {n_mice:<9} {n_files:<9} {n_strides:<11} "
+              f"{mean_phase_deg:<12.2f} {circ_sd_deg:<13.2f} {circ_R:.3f}")
+
+    print("=" * 82)
 
 
 # =============================================================================
@@ -749,10 +813,19 @@ def plot_intra_trial(results_df, genotype, p_id, n_bins=36):
 
 # Descriptive statistics
 def print_descriptive_stats(results_df):
-    
-    print("\n" + "=" * 72)
-    print("DESCRIPTIVE STATISTICS — Mean Phase by Genotype × Timepoint")
-    print("=" * 72)
+    """
+    Pooled-stride descriptive stats by genotype × timepoint.
+
+    As in print_summary_table(), every per-stride phase in the group is
+    pooled into one array and the circular mean/SD/R is computed directly
+    over that pool (equal weight per stride) — matching the computational
+    script's collective-phase statistics rather than averaging per-file
+    means (equal weight per file).
+    """
+    print("\n" + "=" * 82)
+    print("DESCRIPTIVE STATISTICS — Pooled-Stride Phase by Genotype × Timepoint")
+    print("(pools every per-stride phase directly, matching computational pipeline)")
+    print("=" * 82)
 
     timepoints = sorted(results_df["p_id"].unique(), key=extract_p_number)
 
@@ -762,30 +835,87 @@ def print_descriptive_stats(results_df):
             continue
 
         print(f"\n── {genotype} ──")
-        print(f"  {'Timepoint':<10} {'N files':<9} {'N mice':<8} "
-              f"{'Circ. mean':<13} {'Circ. SD':<11} {'Mean R':<9} {'SD R'}")
-        print(f"  {'-'*72}")
+        print(f"  {'Timepoint':<10} {'N files':<9} {'N mice':<8} {'N strides':<10} "
+              f"{'Circ. mean':<13} {'Circ. SD':<11} {'Circ. R'}")
+        print(f"  {'-'*82}")
 
         for tp in timepoints:
             tdf = gdf[gdf["p_id"] == tp]
             if tdf.empty:
                 continue
 
-            phases = tdf["mean_phase_deg"].dropna().values
-            rs     = tdf["vector_strength"].dropna().values
-            n_mice = tdf["mouse_number"].nunique()
+            n_mice  = tdf["mouse_number"].nunique()
+            n_files = len(tdf)
 
-            if len(phases) > 0:
-                theta = np.deg2rad(phases)
-                circ_mean_val, R_mean_vec = circular_mean(theta)
+            pooled_phi = pool_stride_phases_rad(tdf)
+            n_strides  = len(pooled_phi)
+
+            if n_strides > 0:
+                circ_mean_val, circ_R = circular_mean(pooled_phi)
                 circ_mean_deg = float(np.degrees(circ_mean_val) % 360)
-                circ_sd = float(np.degrees(np.sqrt(-2 * np.log(R_mean_vec + 1e-9))))
+                circ_sd = float(np.degrees(np.sqrt(-2 * np.log(circ_R + 1e-9))))
             else:
-                circ_mean_deg = circ_sd = np.nan
+                circ_mean_deg = circ_sd = circ_R = np.nan
 
-            print(f"  {tp:<10} {len(phases):<9} {n_mice:<8} "
-                  f"{circ_mean_deg:<13.2f} {circ_sd:<11.2f} "
-                  f"{rs.mean():<9.3f} {rs.std():.3f}")
+            print(f"  {tp:<10} {n_files:<9} {n_mice:<8} {n_strides:<10} "
+                  f"{circ_mean_deg:<13.2f} {circ_sd:<11.2f} {circ_R:.3f}")
+
+def export_pooled_summary_csv(results_df, save_path):
+    """
+    Writes one row per genotype × timepoint group with the pooled-stride
+    circular mean / circular SD / R / N strides / N files / N mice.
+
+    This is the biological-side equivalent of the numbers the computational
+    script prints in summary_statistics() and plots in
+    plot_save_histogram_polar() — same pooling logic (concatenate all raw
+    per-stride/per-cycle phases, then take one circular mean), so the two
+    CSVs can be fed to an LLM (or joined directly) for a like-for-like
+    comparison instead of accidentally comparing a "mean of means" against
+    a "mean of pooled values".
+    """
+    rows = []
+    for genotype in GENOTYPE_ORDER:
+        gdf = results_df[results_df["genotype"] == genotype]
+        for tp in sorted(gdf["p_id"].unique(), key=extract_p_number):
+            tdf = gdf[gdf["p_id"] == tp]
+            if tdf.empty:
+                continue
+
+            pooled_phi = pool_stride_phases_rad(tdf)
+            n_strides  = len(pooled_phi)
+            n_files    = len(tdf)
+            n_mice     = tdf["mouse_number"].nunique()
+
+            if n_strides == 0:
+                mean_phase_deg = circ_sd_deg = circ_R = np.nan
+            else:
+                mean_phi, circ_R = circular_mean(pooled_phi)
+                mean_phase_deg = float(np.degrees(mean_phi) % 360)
+                if mean_phase_deg > 180:
+                    mean_phase_deg = 360 - mean_phase_deg
+                circ_sd_deg = float(np.degrees(np.sqrt(-2 * np.log(circ_R + 1e-9))))
+
+            rows.append({
+                "genotype":        genotype,
+                "p_id":            tp,
+                "n_mice":          n_mice,
+                "n_files":         n_files,
+                "n_strides":       n_strides,
+                "mean_phase_deg":  mean_phase_deg,
+                "circular_sd_deg": circ_sd_deg,
+                "vector_strength_R": circ_R,
+            })
+
+    if not rows:
+        print("[CSV] No groups to summarise — skipping pooled summary CSV.")
+        return
+
+    summary_df = pd.DataFrame(rows)
+    os.makedirs(save_path, exist_ok=True)
+    out_path = os.path.join(save_path, "systemic_pooled_group_summary.csv")
+    summary_df.to_csv(out_path, index=False)
+    print(f"[CSV] Saved pooled group summary → {out_path}")
+
 
 # Main
 def main():
@@ -847,14 +977,23 @@ def main():
             plot_intra_trial(results_df, genotype, tp)
     
     if save_csv == 1:
-       
-        os.makedirs(SAVE_PATH, exist_ok=True)
 
-        csv_path = os.path.join(SAVE_PATH, "systemic_raw_data.csv")
+        os.makedirs(comparision_save_path, exist_ok=True)
 
+        # Per-file raw data — one row per DLC file, includes the per-file
+        # mean_phase_deg (equal weight per file) AND the raw per-stride
+        # phases. Kept for provenance/QC, but NOT the number to compare
+        # against the computational pipeline directly.
+        csv_path = os.path.join(comparision_save_path, "systemic_raw_data.csv")
         results_df.to_csv(csv_path, index=False)
+        print(f"\n[CSV] Saved per-file raw data → {csv_path}")
 
-        print(f"\n[CSV] Saved → {csv_path}")
+        # Pooled-stride group summary — one row per genotype × timepoint,
+        # computed by pooling every raw per-stride phase (equal weight per
+        # stride) and taking one circular mean, exactly like the
+        # computational script. THIS is the file to compare against the
+        # computational pipeline's pooled numbers / feed to the LLM.
+        export_pooled_summary_csv(results_df, comparision_save_path)
 
 
 
